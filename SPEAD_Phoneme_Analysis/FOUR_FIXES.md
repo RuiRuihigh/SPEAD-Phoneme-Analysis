@@ -15,23 +15,7 @@ pipeline rewrite or optional ASR quality/retry, deduplication, or VAD changes.
    and invalid outputs are reported separately in `mfa_chunk_status.csv` and
    `mfa_summary.json`. Unsubmitted/stale TextGrids are ignored.
 
-## Validation
-
-```sh
-pip install -r requirements-audio-fixes.txt
-python scripts/validate_four_fixes.py --output-dir /tmp/spead-validation
-```
-
-Or open `notebooks/Validate_original_four_fixes.ipynb` in Colab and run all cells.
-CPU is sufficient. The script runs regression tests and replays all 130 original
-ASR transcripts already tracked in this repository. It writes per-file old/new
-scores, reading-level inclusion flags, test output, and the tested Git commit.
-The MFA tests cover real parsing/counting paths with controlled valid, empty,
-malformed, absent, and stale TextGrids. This validation does **not** rerun ASR or
-MFA inference and does not establish acoustic/transcription accuracy.
-
-To additionally inspect saved MFA files, pass `--textgrid-dir PATH`. Without the
-original submitted-chunk manifest, that optional scan cannot detect missing files.
+## Runtime notes
 
 New helper dependencies are included in `requirements.txt`. Existing audio
 runtime dependencies (faster-whisper, soundfile, webrtcvad, ffmpeg, MFA and its
