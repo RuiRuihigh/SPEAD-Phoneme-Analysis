@@ -12,8 +12,8 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
-import soundfile as sf
+from audio_fixes import inspect_textgrid
+from audit_audio import normalize_words
 
 
 PHONE_INVENTORY = [
@@ -51,30 +51,23 @@ def write_csv(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
 
 
 def parse_textgrid_phones(tg_path: Path) -> tuple[list[str], float]:
-    txt = tg_path.read_text(encoding="utf-8", errors="ignore")
-    m = re.search(
-        r'name = "phones".*?intervals: size = \d+(.*?)(?:item \[\d+\]:|\Z)',
-        txt,
-        flags=re.S,
-    )
-    if not m:
-        return [], 0.0
-    block = m.group(1)
-    phones: list[str] = []
-    speech_dur = 0.0
-    for xmin_s, xmax_s, lbl in re.findall(
-        r'xmin = ([0-9.eE+-]+)\s+xmax = ([0-9.eE+-]+)\s+text = "([^"]*)"',
-        block,
-    ):
-        lbl_clean = lbl.strip()
-        if not lbl_clean or lbl_clean in {"sil", "sp", ""}:
-            continue
-        phones.append(re.sub(r"[012]$", "", lbl_clean))
-        speech_dur += float(xmax_s) - float(xmin_s)
-    return phones, speech_dur
+    result = inspect_textgrid(tg_path)
+    return result["phones"], result["duration"]
+
+
+def collect_alignments(directory: Path, expected: dict, filename: str):
+    statuses, results = [], []
+    for chunk_id, duration in expected.items():
+        result = inspect_textgrid(directory / f"{chunk_id}.TextGrid", duration)
+        statuses.append({"filename": filename, "chunk_id": chunk_id, "status": result["status"]})
+        if result["status"] == "aligned":
+            results.append(result)
+    return statuses, results
 
 
 def main() -> None:
+    import numpy as np
+    import soundfile as sf
     parser = argparse.ArgumentParser()
     parser.add_argument("--transcripts", default="outputs/audio_audit/asr_transcripts.jsonl")
     parser.add_argument("--wav-dir", default="tmp/audio_wav")
@@ -104,6 +97,7 @@ def main() -> None:
     records = [json.loads(line) for line in Path(args.transcripts).open(encoding="utf-8")]
     file_meta = {}
     total_chunks = 0
+    expected_chunks = {}
     for rec in records:
         stem = Path(rec["filename"]).stem
         words = rec.get("words", [])
@@ -132,7 +126,7 @@ def main() -> None:
         spk_dir.mkdir(parents=True, exist_ok=True)
         kept = 0
         for idx, ch in enumerate(chunks):
-            txt = " ".join(re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", " ".join(x["word"] for x in ch))).lower()
+            txt = " ".join(normalize_words(" ".join(x["word"] for x in ch)))
             if not txt:
                 continue
             s_idx = max(0, int((ch[0]["start"] - 0.15) * sr))
@@ -141,6 +135,7 @@ def main() -> None:
                 continue
             sf.write(spk_dir / f"utt_{idx:04d}.wav", audio[s_idx:e_idx], sr, subtype="PCM_16")
             (spk_dir / f"utt_{idx:04d}.lab").write_text(txt + "\n", encoding="utf-8")
+            expected_chunks.setdefault(stem, {})[f"utt_{idx:04d}"] = (e_idx - s_idx) / sr
             kept += 1
             total_chunks += 1
 
@@ -175,19 +170,21 @@ def main() -> None:
     total_aligned_chunks = 0
     total_spn = 0
     total_realized_phones = 0
+    chunk_statuses = []
 
     for stem, meta in sorted(file_meta.items()):
         spk_out = mfa_out / stem
-        tgs = sorted(spk_out.glob("*.TextGrid")) if spk_out.exists() else []
+        statuses, results = collect_alignments(spk_out, expected_chunks.get(stem, {}), meta["filename"])
+        chunk_statuses.extend(statuses)
         counts = Counter()
         aligned_dur = 0.0
-        for tg in tgs:
-            ph_list, dur = parse_textgrid_phones(tg)
+        for result in results:
+            ph_list, dur = result["phones"], result["duration"]
             aligned_dur += dur
             for ph in ph_list:
                 counts[ph] += 1
 
-        total_aligned_chunks += len(tgs)
+        total_aligned_chunks += len(results)
         spn_cnt = counts.get("spn", 0)
         arpabet_total = sum(counts.get(p, 0) for p in PHONE_INVENTORY)
         total_spn += spn_cnt
@@ -195,8 +192,8 @@ def main() -> None:
 
         row = {
             **meta,
-            "chunks_aligned": len(tgs),
-            "alignment_rate_pct": round(100.0 * len(tgs) / max(meta["chunks_submitted"], 1), 2) if meta["chunks_submitted"] else 0.0,
+            "chunks_aligned": len(results),
+            "alignment_rate_pct": round(100.0 * len(results) / max(meta["chunks_submitted"], 1), 2) if meta["chunks_submitted"] else 0.0,
             "aligned_phone_dur_sec": round(aligned_dur, 2),
             "total_arpabet_phones": arpabet_total,
             "spn_oov_phones": spn_cnt,
@@ -207,7 +204,7 @@ def main() -> None:
         per_file_rows.append(row)
 
         # Single-file full readings (exclude split fragments and silent files) for distribution comparison.
-        if meta["chunks_submitted"] > 0 and len(tgs) > 0:
+        if meta["chunks_submitted"] > 0 and len(results) > 0:
             if meta["script_type"] == "df_script" and "_1" not in stem and "_2" not in stem and "_extra" not in stem and arpabet_total >= 1500:
                 df_file_counters.append(counts)
             elif meta["script_type"] == "LP_script" and "LP1_LP2" not in stem and arpabet_total >= 1000 and arpabet_total <= 3000:
@@ -247,7 +244,10 @@ def main() -> None:
         )
     write_csv(out_dir / "mfa_vs_intended_phone_comparison.csv", list(comp_rows[0]), comp_rows)
 
+    write_csv(out_dir / "mfa_chunk_status.csv", ["filename", "chunk_id", "status"], chunk_statuses)
+
     summary = {
+        "chunk_status_counts": dict(Counter(row["status"] for row in chunk_statuses)),
         "aligner": "Montreal Forced Aligner 3.3.9 (english_us_arpa acoustic + augmented english_us_arpa.dict)",
         "total_chunks_submitted": total_chunks,
         "total_chunks_aligned": total_aligned_chunks,

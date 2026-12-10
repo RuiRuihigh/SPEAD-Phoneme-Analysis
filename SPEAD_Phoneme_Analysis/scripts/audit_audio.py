@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import difflib
 import json
 import math
 import re
@@ -14,12 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
-import soundfile as sf
-import webrtcvad
-from faster_whisper import WhisperModel
-from faster_whisper.audio import decode_audio
-from faster_whisper.vad import VadOptions, get_speech_timestamps
+from audio_fixes import expand_numbers, word_opcodes, df_reading_groups
 
 
 ASR_EQUIVALENTS = {
@@ -41,7 +35,7 @@ ASR_EQUIVALENTS = {
 
 # Canonical word-level normalization matching analyze_phonemes.mjs (excluding stutter fragments).
 def normalize_words(text: str, strip_stutters: bool = False) -> list[str]:
-    t = text.replace("\u00ad", "").replace("‘", "'").replace("’", "'")
+    t = expand_numbers(text).replace("\u00ad", "").replace("‘", "'").replace("’", "'")
     if strip_stutters:
         t = re.sub(r"\bshi(?:…|\.{3})", " ", t, flags=re.I)
         t = re.sub(r"\bs-(?=\s|[”\"']|$)", " ", t, flags=re.I)
@@ -102,6 +96,8 @@ def probe_audio(path: Path) -> dict:
 
 
 def webrtc_vad_stats(audio_16k: np.ndarray, aggressiveness: int = 2) -> dict:
+    import numpy as np
+    import webrtcvad
     vad = webrtcvad.Vad(aggressiveness)
     pcm16 = np.clip(audio_16k * 32767.0, -32768, 32767).astype(np.int16)
     frame_len = 480  # 30 ms at 16 kHz
@@ -127,7 +123,6 @@ def webrtc_vad_stats(audio_16k: np.ndarray, aggressiveness: int = 2) -> dict:
 
 
 def align_words(ref: list[str], hyp: list[str]) -> dict:
-    sm = difflib.SequenceMatcher(None, ref, hyp, autojunk=False)
     hits = 0
     subs = 0
     dels = 0
@@ -137,7 +132,7 @@ def align_words(ref: list[str], hyp: list[str]) -> dict:
     inserted_words: list[str] = []
     matched_indices: set[int] = set()
 
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    for tag, i1, i2, j1, j2 in word_opcodes(ref, hyp):
         if tag == "equal":
             hits += i2 - i1
             matched_indices.update(range(i1, i2))
@@ -218,7 +213,81 @@ def write_csv(path: Path, fieldnames: list[str], rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+def summarize_readings(subject_buckets, lp_ref, df_ref, lp_word_stats, df_word_stats):
+    subject_rows = []
+    for (sub_id, script_type), source_items in sorted(subject_buckets.items(), key=lambda kv: (int(kv[0][0] or 0), kv[0][1])):
+        groups = (df_reading_groups(source_items, df_ref) if script_type == "df_script"
+                  else [(source_items, "original_lp_best_take", True)])
+        for group_index, (items, reading_status, include_in_summary) in enumerate(groups, 1):
+            ref_tokens = lp_ref if script_type == "LP_script" else df_ref
+            target_stats = lp_word_stats if script_type == "LP_script" else df_word_stats
+            if not include_in_summary:
+                target_stats = [{"hits": 0, "deletions": 0, "substitutions": 0} for _ in ref_tokens]
+
+            # For LP subjects with LP1 and LP2 (two full readings), score the best/individual runs and avoid penalizing for 2x repetition.
+            if script_type == "LP_script" and len(items) > 1:
+                # Score each LP run individually for word-miss stats, and also report best coverage.
+                best_aln = None
+                for it in items:
+                    a = align_words(ref_tokens, it["hyp_tokens"])
+                    if best_aln is None or a["hits"] > best_aln["hits"]:
+                        best_aln = a
+                    for i in a["matched_indices"]:
+                        target_stats[i]["hits"] += 1
+                    for i in a["deleted_indices"]:
+                        target_stats[i]["deletions"] += 1
+                    for i, _ in a["substituted_indices"]:
+                        target_stats[i]["substitutions"] += 1
+                aln_sub = best_aln
+            else:
+                merged_hyp = [tok for it in items for tok in it["hyp_tokens"]]
+                aln_sub = align_words(ref_tokens, merged_hyp)
+                for i in aln_sub["matched_indices"]:
+                    target_stats[i]["hits"] += 1
+                for i in aln_sub["deleted_indices"]:
+                    target_stats[i]["deletions"] += 1
+                for i, _ in aln_sub["substituted_indices"]:
+                    target_stats[i]["substitutions"] += 1
+
+            del_words = Counter(ref_tokens[i] for i in aln_sub["deleted_indices"])
+            sub_matched, sub_cat, sub_reason = classify_script_match(
+                aln_sub, sum(it["speech_sec"] for it in items), "merged", is_merged_subject=include_in_summary
+            )
+            subject_rows.append(
+                {
+                    "subject_id": sub_id,
+                    "reading_id": f"{sub_id}:{script_type}:{group_index}",
+                    "reading_status": reading_status,
+                    "include_in_summary": include_in_summary,
+                    "script_type": script_type,
+                    "file_count": len(items),
+                    "files": "; ".join(it["filename"] for it in items),
+                    "total_duration_sec": round(sum(it["dur_sec"] for it in items), 2),
+                    "ref_words": aln_sub["ref_words"],
+                    "hyp_words": aln_sub["hyp_words"],
+                    "word_hits": aln_sub["hits"],
+                    "word_substitutions": aln_sub["substitutions"],
+                    "word_deletions_missed": aln_sub["deletions"],
+                    "word_insertions": aln_sub["insertions"],
+                    "wer_pct": round(aln_sub["wer_pct"], 2),
+                    "script_word_coverage_pct": round(aln_sub["coverage_pct"], 2),
+                    "bag_of_words_recall_pct": round(aln_sub["bag_recall_pct"], 2),
+                    "matched_script": sub_matched,
+                    "script_match_flag": sub_cat,
+                    "script_match_reason": sub_reason,
+                    "missed_words_summary": "; ".join(f"{w}({c})" for w, c in del_words.most_common(30)),
+                }
+            )
+
+    return subject_rows
+
+
 def main() -> None:
+    import numpy as np
+    import soundfile as sf
+    from faster_whisper import WhisperModel
+    from faster_whisper.audio import decode_audio
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
     parser = argparse.ArgumentParser()
     parser.add_argument("--audio-dir", required=True)
     parser.add_argument("--lp-text", default="working/lp_raw.txt")
@@ -414,62 +483,7 @@ def main() -> None:
             print(f"Processed {idx}/{len(files)} files in {time.time() - t_all:.1f}s", flush=True)
 
     # Merged per-(subject, script) analysis so split recordings (_1/_2, LP1/LP2) are assessed fairly.
-    subject_rows = []
-    for (sub_id, script_type), items in sorted(subject_buckets.items(), key=lambda kv: (int(kv[0][0] or 0), kv[0][1])):
-        ref_tokens = lp_ref if script_type == "LP_script" else df_ref
-        target_stats = lp_word_stats if script_type == "LP_script" else df_word_stats
-
-        # For LP subjects with LP1 and LP2 (two full readings), score the best/individual runs and avoid penalizing for 2x repetition.
-        if script_type == "LP_script" and len(items) > 1:
-            # Score each LP run individually for word-miss stats, and also report best coverage.
-            best_aln = None
-            for it in items:
-                a = align_words(ref_tokens, it["hyp_tokens"])
-                if best_aln is None or a["hits"] > best_aln["hits"]:
-                    best_aln = a
-                for i in a["matched_indices"]:
-                    target_stats[i]["hits"] += 1
-                for i in a["deleted_indices"]:
-                    target_stats[i]["deletions"] += 1
-                for i, _ in a["substituted_indices"]:
-                    target_stats[i]["substitutions"] += 1
-            aln_sub = best_aln
-        else:
-            merged_hyp = [tok for it in items for tok in it["hyp_tokens"]]
-            aln_sub = align_words(ref_tokens, merged_hyp)
-            for i in aln_sub["matched_indices"]:
-                target_stats[i]["hits"] += 1
-            for i in aln_sub["deleted_indices"]:
-                target_stats[i]["deletions"] += 1
-            for i, _ in aln_sub["substituted_indices"]:
-                target_stats[i]["substitutions"] += 1
-
-        del_words = Counter(ref_tokens[i] for i in aln_sub["deleted_indices"])
-        sub_matched, sub_cat, sub_reason = classify_script_match(
-            aln_sub, sum(it["speech_sec"] for it in items), "merged", is_merged_subject=True
-        )
-        subject_rows.append(
-            {
-                "subject_id": sub_id,
-                "script_type": script_type,
-                "file_count": len(items),
-                "files": "; ".join(it["filename"] for it in items),
-                "total_duration_sec": round(sum(it["dur_sec"] for it in items), 2),
-                "ref_words": aln_sub["ref_words"],
-                "hyp_words": aln_sub["hyp_words"],
-                "word_hits": aln_sub["hits"],
-                "word_substitutions": aln_sub["substitutions"],
-                "word_deletions_missed": aln_sub["deletions"],
-                "word_insertions": aln_sub["insertions"],
-                "wer_pct": round(aln_sub["wer_pct"], 2),
-                "script_word_coverage_pct": round(aln_sub["coverage_pct"], 2),
-                "bag_of_words_recall_pct": round(aln_sub["bag_recall_pct"], 2),
-                "matched_script": sub_matched,
-                "script_match_flag": sub_cat,
-                "script_match_reason": sub_reason,
-                "missed_words_summary": "; ".join(f"{w}({c})" for w, c in del_words.most_common(30)),
-            }
-        )
+    subject_rows = summarize_readings(subject_buckets, lp_ref, df_ref, lp_word_stats, df_word_stats)
 
     write_csv(out_dir / "audio_vad_and_asr_per_file.csv", list(per_file_rows[0]), per_file_rows)
     write_csv(out_dir / "subject_script_summary.csv", list(subject_rows[0]), subject_rows)
@@ -539,10 +553,10 @@ def main() -> None:
             if r["matched_script"] == "NO"
         ],
         "df_subject_mean_wer_pct": round(
-            float(np.mean([r["wer_pct"] for r in subject_rows if r["script_type"] == "df_script"])), 2
+            float(np.mean([r["wer_pct"] for r in subject_rows if r["script_type"] == "df_script" and r["include_in_summary"]])), 2
         ),
         "lp_subject_mean_wer_pct": round(
-            float(np.mean([r["wer_pct"] for r in subject_rows if r["script_type"] == "LP_script"])), 2
+            float(np.mean([r["wer_pct"] for r in subject_rows if r["script_type"] == "LP_script" and r["include_in_summary"]])), 2
         ),
     }
     (out_dir / "audio_audit_summary.json").write_text(
