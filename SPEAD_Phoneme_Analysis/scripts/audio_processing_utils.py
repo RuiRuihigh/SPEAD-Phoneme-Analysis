@@ -1,4 +1,4 @@
-"""Shared corrections for the original audio audit and MFA pipeline."""
+"""Text normalization, word alignment, reading grouping, and TextGrid validation."""
 from __future__ import annotations
 
 import math

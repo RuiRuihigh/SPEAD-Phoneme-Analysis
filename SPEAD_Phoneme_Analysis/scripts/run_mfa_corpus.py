@@ -12,7 +12,7 @@ import subprocess
 from collections import Counter
 from pathlib import Path
 
-from audio_fixes import inspect_textgrid
+from audio_processing_utils import inspect_textgrid
 from audit_audio import normalize_words
 
 

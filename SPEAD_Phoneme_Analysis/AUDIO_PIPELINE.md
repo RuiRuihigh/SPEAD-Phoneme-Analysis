@@ -1,4 +1,4 @@
-# Four corrections to the original audio pipeline
+# Audio pipeline processing notes
 
 Based on upstream commit `c967728`. This branch does not include the later
 pipeline rewrite or optional ASR quality/retry, deduplication, or VAD changes.
